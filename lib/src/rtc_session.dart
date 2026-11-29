@@ -3164,6 +3164,8 @@ class RTCSession extends EventManager implements Owner {
         _rtcOfferConstraints ??
         <String, dynamic>{};
     bool sdpOffer = options['sdpOffer'] ?? false;
+    // 세션 갱신(Session-Timers) 등 — 전송 오류·시간 초과도 세션을 끝내지 않고 onFailed 로.
+    final bool nonFatal = options['nonFatal'] == true;
 
     bool succeeded = false;
 
@@ -3247,9 +3249,11 @@ class RTCSession extends EventManager implements Owner {
           onFailed(event.response);
         });
         handlers.on(EventOnTransportError(), (EventOnTransportError event) {
+          if (nonFatal) return onFailed();
           onTransportError(); // Do nothing because session ends.
         });
         handlers.on(EventOnRequestTimeout(), (EventOnRequestTimeout event) {
+          if (nonFatal) return onFailed();
           onRequestTimeout(); // Do nothing because session ends.
         });
         handlers.on(EventOnDialogError(), (EventOnDialogError event) {
@@ -3275,9 +3279,11 @@ class RTCSession extends EventManager implements Owner {
         onFailed(event.response);
       });
       handlers.on(EventOnTransportError(), (EventOnTransportError event) {
+        if (nonFatal) return onFailed();
         onTransportError(); // Do nothing because session ends.
       });
       handlers.on(EventOnRequestTimeout(), (EventOnRequestTimeout event) {
+        if (nonFatal) return onFailed();
         onRequestTimeout(); // Do nothing because session ends.
       });
       handlers.on(EventOnDialogError(), (EventOnDialogError event) {
@@ -3481,10 +3487,18 @@ class RTCSession extends EventManager implements Owner {
           if (_state == RtcSessionState.terminated) return;
           logger.d(
               'runSessionTimer() | sending session refresh request with expires=$expires, delayMs=$delayMs');
+          // Stone Call (2026-11-29): 앱이 복구를 맡으면 갱신이 전송 오류·시간 초과로
+          // 실패해도 통화를 끝내지 않는다. 통화 중 Wi-Fi 가 30초 끊긴 사이 60초 갱신이
+          // 끊긴 연결로 나가 "500 Connection Error" 로 그룹 통화가 끊겼다. 다음 갱신이나
+          // 재연결 re-INVITE 가 세션을 갱신하고, 서버가 세션을 이미 끝냈으면 408/481 로
+          // 끝난다(대화 오류는 그대로 치명).
+          final Map<String, dynamic> refreshOptions = <String, dynamic>{
+            'nonFatal': appManagesIceRecovery,
+          };
           if (_sessionTimers.refreshMethod == SipMethod.UPDATE) {
-            _sendUpdate();
+            _sendUpdate(refreshOptions);
           } else {
-            _sendReinvite();
+            _sendReinvite(refreshOptions);
           }
         },
       );

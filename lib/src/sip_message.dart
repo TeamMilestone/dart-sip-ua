@@ -541,13 +541,11 @@ class IncomingRequest extends IncomingMessage {
     List<dynamic> supported = <dynamic>[];
     dynamic to = getHeader('To');
 
-    reason = reason ?? null;
-
-    // Validate code and reason values.
+    // Validate code values. (JsSIP 은 reason 이 문자열이 아닐 때만 거부한다 — 예전 포팅은
+    // reason 이 있기만 하면 던져, terminate({status_code: 603, reason_phrase: 'Decline'})
+    // 같은 거절이 비동기 예외로 사라지고 아무 응답도 나가지 않았다 (Stone Call 2026-11-29).)
     if (code < 100 || code > 699) {
       throw Exceptions.TypeError('Invalid status_code: $code');
-    } else if (reason != null) {
-      throw Exceptions.TypeError('Invalid reason_phrase: $reason');
     }
 
     reason = reason ?? DartSIP_C.REASON_PHRASE[code] ?? '';
