@@ -641,7 +641,7 @@ class RTCSession extends EventManager implements Owner {
             session: this, originator: Originator.local, stream: stream));
       } catch (error) {
         if (_state == RtcSessionState.terminated) {
-          throw Exceptions.InvalidStateError('terminated');
+          return;
         }
         request.reply(480);
         _failed(
@@ -654,12 +654,12 @@ class RTCSession extends EventManager implements Owner {
             'User Denied Media Access');
         logger.e('emit "getusermediafailed" [error:${error.toString()}]');
         emit(EventGetUserMediaFailed(exception: error));
-        throw Exceptions.InvalidStateError('getUserMedia() failed');
+        return;
       }
     }
 
     if (_state == RtcSessionState.terminated) {
-      throw Exceptions.InvalidStateError('terminated');
+      return;
     }
 
     // Attach MediaStream to RTCPeerconnection.
@@ -668,10 +668,10 @@ class RTCSession extends EventManager implements Owner {
     if (stream != null) {
       switch (sdpSemantics) {
         case 'unified-plan':
-          stream.getTracks().forEach((MediaStreamTrack track) async {
-            RTCRtpSender sender = await _connection!.addTrack(track, stream!);
+          for (MediaStreamTrack track in stream.getTracks()) {
+            RTCRtpSender sender = await _connection!.addTrack(track, stream);
             _senders.add(sender);
-          });
+          }
           break;
         case 'plan-b':
           _connection!.addStream(stream);
@@ -692,7 +692,9 @@ class RTCSession extends EventManager implements Owner {
       logger.d('emit "sdp"');
       final String? processedSDP = _sdpOfferToWebRTC(request.body);
       emit(EventSdp(
-          originator: Originator.remote, type: SdpType.offer, sdp: processedSDP));
+          originator: Originator.remote,
+          type: SdpType.offer,
+          sdp: processedSDP));
 
       RTCSessionDescription offer =
           RTCSessionDescription(processedSDP, SdpType.offer.name);
@@ -711,14 +713,14 @@ class RTCSession extends EventManager implements Owner {
         logger.e(
             'emit "peerconnection:setremotedescriptionfailed" [error:${error.toString()}]');
         emit(EventSetRemoteDescriptionFailed(exception: error));
-        throw Exceptions.TypeError(
-            'peerconnection.setRemoteDescription() failed');
+        // 순정 #606: 실패를 이미 처리했으면 answer() 에서 던지지 않는다.
+        return;
       }
     }
 
     // Create local description.
     if (_state == RtcSessionState.terminated) {
-      throw Exceptions.InvalidStateError('terminated');
+      return;
     }
 
     RTCSessionDescription desc;
@@ -736,7 +738,7 @@ class RTCSession extends EventManager implements Owner {
     }
 
     if (_state == RtcSessionState.terminated) {
-      throw Exceptions.InvalidStateError('terminated');
+      return;
     }
 
     // Send reply.
@@ -1121,6 +1123,13 @@ class RTCSession extends EventManager implements Owner {
       }
     });
     handlers.on(EventCallFailed(), (EventCallFailed event) {
+      int? status = _reOfferRefused(event);
+      if (status != null) {
+        _localHold = false;
+        _onunhold(Originator.local);
+        options!['onFailed']?.call(status);
+        return;
+      }
       terminate(<String, dynamic>{
         'cause': DartSIP_C.CausesType.WEBRTC_ERROR,
         'status_code': 500,
@@ -1173,6 +1182,13 @@ class RTCSession extends EventManager implements Owner {
       }
     });
     handlers.on(EventCallFailed(), (EventCallFailed event) {
+      int? status = _reOfferRefused(event);
+      if (status != null) {
+        _localHold = true;
+        _onhold(Originator.local);
+        options!['onFailed']?.call(status);
+        return;
+      }
       terminate(<String, dynamic>{
         'cause': DartSIP_C.CausesType.WEBRTC_ERROR,
         'status_code': 500,
@@ -1244,7 +1260,19 @@ class RTCSession extends EventManager implements Owner {
     });
 
     handlers.on(EventCallFailed(), (EventCallFailed event) {
-      if (failed != null) {
+      // 순정 #605: 오류 응답(491·488·5xx…)으로 거절되면 세션과 미디어는 그대로다 —
+      // 로컬 offer 를 되돌리고(rollback) 상태 코드를 알린다.
+      int? status = _reOfferRefused(event);
+      if (status != null) {
+        options!['onFailed']?.call(status);
+        failed?.call(event.response);
+        return;
+      }
+      // 포크: [failed] 를 넘겼으면 응답 없는 실패(전송 오류·시간 초과)도 세션을 끝내지 않고
+      // 앱에 넘긴다 — 통화 중 네트워크 전환의 ICE restart 를 앱이 다시 시도한다
+      // (Stone Call, 2026-11-29). 408/481 은 onDialogError 로 세션이 끝나 여기 오지 않는다.
+      if (failed != null && _state != RtcSessionState.terminated) {
+        _rollbackLocalOffer();
         failed(event.response);
         return;
       }
@@ -1362,8 +1390,10 @@ class RTCSession extends EventManager implements Owner {
           _state == RtcSessionState.answered) {
         _state = RtcSessionState.canceled;
         _request.reply(487);
+        // The CANCEL's Reason header (RFC 3326), e.g. `SIP;cause=200;text="Call
+        // completed elsewhere"`: a request has no reason phrase of its own.
         _failed(Originator.remote, null, request, null, 487,
-            DartSIP_C.CausesType.CANCELED, request.reason_phrase);
+            DartSIP_C.CausesType.CANCELED, request.getHeader('reason'));
       }
     } else {
       // Requests arriving here are in-dialog requests.
@@ -1553,6 +1583,36 @@ class RTCSession extends EventManager implements Owner {
   }
 
   /**
+   * A re-INVITE or UPDATE refused with a final error response (491 Request
+   * Pending, 488, 5xx...) leaves the session and its media as they were
+   * (RFC 3261 14.1), so the call goes on: the local offer is rolled back and
+   * the status returned. Null when the session can't go on (no error
+   * response: no answer SDP, or an answer that could not be applied).
+   * 408 / 481 end the dialog through onDialogError and never come here.
+   */
+  int? _reOfferRefused(EventCallFailed event) {
+    dynamic response = event.response;
+    if (response is! IncomingResponse || _state == RtcSessionState.terminated) {
+      return null;
+    }
+    int? status = response.status_code;
+    if (status == null || status < 300) {
+      return null;
+    }
+    _rollbackLocalOffer();
+    return status;
+  }
+
+  void _rollbackLocalOffer() async {
+    try {
+      await _connection
+          ?.setLocalDescription(RTCSessionDescription('', 'rollback'));
+    } catch (e) {
+      logger.d('rollback after a refused re-offer failed: $e');
+    }
+  }
+
+  /**
    * Check if RTCSession is ready for an outgoing re-INVITE or UPDATE with SDP.
    */
   bool _isReadyToReOffer() {
@@ -1689,13 +1749,21 @@ class RTCSession extends EventManager implements Owner {
   }
 
   void _iceRestart() async {
-    Map<String, dynamic> offerConstraints = _rtcOfferConstraints ??
-        <String, dynamic>{
-          'mandatory': <String, dynamic>{},
-          'optional': <dynamic>[],
-        };
-    offerConstraints['mandatory']['IceRestart'] = true;
-    renegotiate(options: offerConstraints);
+    // A copy, so later offers don't restart ICE too.
+    Map<String, dynamic> offerConstraints = <String, dynamic>{
+      'optional': <dynamic>[],
+      ...?_rtcOfferConstraints,
+      'mandatory': <String, dynamic>{
+        ...?_rtcOfferConstraints?['mandatory'],
+        'IceRestart': true,
+      },
+    };
+    // The constraints go in 'rtcOfferConstraints', and 'video: false' keeps
+    // renegotiate() from taking the restart for an upgrade to video.
+    renegotiate(options: <String, dynamic>{
+      'rtcOfferConstraints': offerConstraints,
+      'mediaConstraints': <String, dynamic>{'audio': true, 'video': false},
+    });
   }
 
   Future<void> _createRTCConnection(Map<String, dynamic> pcConfig,
@@ -1766,7 +1834,8 @@ class RTCSession extends EventManager implements Owner {
               RTCIceConnectionState.RTCIceConnectionStateConnected ||
           state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
         print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        print('✅ [ICE] State: ${state == RTCIceConnectionState.RTCIceConnectionStateConnected ? "CONNECTED" : "COMPLETED"}');
+        print(
+            '✅ [ICE] State: ${state == RTCIceConnectionState.RTCIceConnectionStateConnected ? "CONNECTED" : "COMPLETED"}');
         print('   타임스탬프: $timestamp');
         print('   🎉 음성 연결 가능!');
         print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -1847,8 +1916,15 @@ class RTCSession extends EventManager implements Owner {
   Future<RTCSessionDescription> _createLocalDescription(
       SdpType type, Map<String, dynamic>? constraints) async {
     logger.d('createLocalDescription()');
-    // ICE Restart 시 이전 상태가 Complete이면 candidate 없이 즉시 반환되는 문제 수정
-    // 항상 New로 리셋하여 ICE gathering을 기다리도록 함
+    // 포크: 순정은 상태를 처음 한 번만 New 로 둬(??=) 재협상에 바로 답하지만, ICE restart
+    // 에도 새 candidate 없이 답했다. 그래서 2026-04-09 부터 늘 New 로 되돌리고 수집을
+    // 기다린다 — 다만 ICE restart 가 아니면 수집이 다시 일어나지 않으므로, 이전 local
+    // description 의 ice-ufrag 를 기억해 두었다가 아래에서 바뀌지 않았으면 바로 끝낸다.
+    String? previousUfrag;
+    try {
+      previousUfrag =
+          iceUfragOf((await _connection!.getLocalDescription())?.sdp);
+    } catch (_) {}
     _iceGatheringState = RTCIceGatheringState.RTCIceGatheringStateNew;
     Completer<RTCSessionDescription> completer =
         Completer<RTCSessionDescription>();
@@ -1908,10 +1984,7 @@ class RTCSession extends EventManager implements Owner {
         _iceGatheringState = RTCIceGatheringState.RTCIceGatheringStateComplete;
         _rtcReady = true;
         RTCSessionDescription? desc = await _connection!.getLocalDescription();
-        logger.d('emit "sdp"');
-        emit(
-            EventSdp(originator: Originator.local, type: type, sdp: desc!.sdp));
-        completer.complete(desc);
+        completer.complete(_emitLocalSdp(type, desc!));
       }
     }
 
@@ -1955,7 +2028,8 @@ class RTCSession extends EventManager implements Owner {
           print('🎯 [ICE] 첫 번째 Candidate 수집');
           print('   타임스탬프: $timestamp');
           print('   Type: $candidateType');
-          print('   Timeout: ${ua.configuration.ice_gathering_timeout}ms 후 SDP 전송');
+          print(
+              '   Timeout: ${ua.configuration.ice_gathering_timeout}ms 후 SDP 전송');
           print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
           /**
@@ -1969,10 +2043,10 @@ class RTCSession extends EventManager implements Owner {
           }
         } else {
           // 후속 candidate 수집 로깅
-          final elapsedMs = firstCandidateTime != null
-              ? timestamp - firstCandidateTime!
-              : 0;
-          print('   📌 [ICE] Candidate #$candidateCount: $candidateType (+${elapsedMs}ms)');
+          final elapsedMs =
+              firstCandidateTime != null ? timestamp - firstCandidateTime! : 0;
+          print(
+              '   📌 [ICE] Candidate #$candidateCount: $candidateType (+${elapsedMs}ms)');
         }
 
         emit(EventIceCandidate(candidate, ready));
@@ -1994,17 +2068,36 @@ class RTCSession extends EventManager implements Owner {
         RTCIceGatheringState.RTCIceGatheringStateComplete) {
       _rtcReady = true;
       RTCSessionDescription? desc = await _connection!.getLocalDescription();
-      logger.d('emit "sdp"');
-      emit(EventSdp(originator: Originator.local, type: type, sdp: desc!.sdp));
-      return desc;
+      return _emitLocalSdp(type, desc!);
     }
 
-    // ICE restart 가 아닌 재협상(BUNDLE 위 re-INVITE 의 answer·hold 등)은 수집이
-    // 다시 일어나지 않아 위에서 New 로 되돌린 뒤 candidate 도 수집 상태 이벤트도
-    // 오지 않는다 — 그대로 두면 answer 가 영영 안 나간다(그룹 통화 포커스
-    // re-INVITE 에 200 OK 를 못 보내던 원인). 잠깐 기다려 아무 신호가 없고 연결도
-    // 수집 중이 아니면 지금 local description 으로 끝낸다. (JsSIP 은 restart 가
-    // 아니고 이미 complete 면 바로 끝낸다.)
+    // 포크: ICE restart 가 아닌 재협상(BUNDLE 위 그룹 통화 포커스 re-INVITE 의 answer,
+    // hold 등)은 수집이 다시 일어나지 않아 candidate 도 수집 상태 이벤트도 오지 않는다.
+    // ice-ufrag 가 그대로이고 연결이 수집 중이 아니면 기다리지 않고 바로 끝낸다 — 예전에는
+    // 아래 300 ms 를 다 기다려 re-INVITE 마다 answer 가 0.3초 늦었다(2026-11-30). 처음
+    // 협상(이전 local description 없음)과 ufrag 가 바뀐 ICE restart 는 수집을 기다린다.
+    if (!finished && !completer.isCompleted) {
+      String? newUfrag;
+      try {
+        newUfrag = iceUfragOf((await _connection!.getLocalDescription())?.sdp);
+      } catch (_) {}
+      if (!isIceRestart(previousUfrag, newUfrag)) {
+        RTCIceGatheringState? state;
+        try {
+          state = await _connection?.getIceGatheringState();
+        } catch (_) {}
+        if (state != RTCIceGatheringState.RTCIceGatheringStateGathering) {
+          logger.d(
+              'createLocalDescription() | ICE restart 아님(ufrag 같음, $state) → 바로 SDP 사용');
+          await ready();
+          return completer.future;
+        }
+      }
+    }
+
+    // 안전장치: 위에서 끝내지 못한 경우(ufrag 를 못 읽음 등) 잠깐 기다려 아무 신호가 없고
+    // 연결도 수집 중이 아니면 지금 local description 으로 끝낸다 — 그대로 두면 answer 가
+    // 영영 안 나간다(2026-11-29, 그룹 통화 포커스 re-INVITE 에 200 OK 를 못 보내던 원인).
     setTimeout(() async {
       if (finished ||
           candidateCount > 0 ||
@@ -2021,6 +2114,19 @@ class RTCSession extends EventManager implements Owner {
     }, _renegotiationGatheringGraceMs);
 
     return completer.future;
+  }
+
+  /// Emits the local SDP just before it goes out and returns it as the
+  /// listeners left it. As in JsSIP, an 'sdp' listener may rewrite the
+  /// outgoing SDP by assigning `event.sdp`; the peer connection's own local
+  /// description is not touched.
+  RTCSessionDescription _emitLocalSdp(
+      SdpType type, RTCSessionDescription desc) {
+    logger.d('emit "sdp"');
+    EventSdp event =
+        EventSdp(originator: Originator.local, type: type, sdp: desc.sdp);
+    emit(event);
+    return RTCSessionDescription(event.sdp, desc.type);
   }
 
   /**
@@ -2283,6 +2389,21 @@ class RTCSession extends EventManager implements Owner {
   }
 
   /// 그룹 통화 포커스가 보낸 요청인가 (RFC 4579 §4.1 Contact `;isfocus`).
+  /// SDP 의 첫 `a=ice-ufrag` 값 (세션·미디어 수준 어디든). 없으면 null.
+  static String? iceUfragOf(String? sdp) {
+    if (sdp == null) return null;
+    final Match? m =
+        RegExp(r'^a=ice-ufrag:(\S+)', multiLine: true).firstMatch(sdp);
+    return m?.group(1);
+  }
+
+  /// 새 local description 이 ICE restart 인가 — 이전 것이 없으면(처음 협상) 수집을
+  /// 기다려야 하므로 true, ufrag 를 못 읽으면 모르니 true, 같으면 false.
+  static bool isIceRestart(String? previousUfrag, String? newUfrag) {
+    if (previousUfrag == null || newUfrag == null) return true;
+    return previousUfrag != newUfrag;
+  }
+
   static bool isFocusContact(String? contact) =>
       RegExp(r';\s*isfocus\b', caseSensitive: false).hasMatch(contact ?? '');
 
@@ -2659,10 +2780,10 @@ class RTCSession extends EventManager implements Owner {
     if (stream != null) {
       switch (sdpSemantics) {
         case 'unified-plan':
-          stream.getTracks().forEach((MediaStreamTrack track) async {
-            RTCRtpSender sender = await _connection!.addTrack(track, stream!);
+          for (MediaStreamTrack track in stream.getTracks()) {
+            RTCRtpSender sender = await _connection!.addTrack(track, stream);
             _senders.add(sender);
-          });
+          }
           break;
         case 'plan-b':
           _connection!.addStream(stream);
@@ -2954,7 +3075,8 @@ class RTCSession extends EventManager implements Owner {
         onFailed();
         return;
       } else if (response.getHeader('Content-Type') != 'application/sdp') {
-        print('❌ [Re-INVITE] Content-Type이 application/sdp 아님: ${response.getHeader('Content-Type')}');
+        print(
+            '❌ [Re-INVITE] Content-Type이 application/sdp 아님: ${response.getHeader('Content-Type')}');
         onFailed();
         return;
       }
@@ -3000,7 +3122,8 @@ class RTCSession extends EventManager implements Owner {
         succeeded = true;
       });
       handlers.on(EventOnErrorResponse(), (EventOnErrorResponse event) {
-        print('❌ [Re-INVITE] EventOnErrorResponse 수신: ${(event.response as IncomingResponse?)?.status_code}');
+        print(
+            '❌ [Re-INVITE] EventOnErrorResponse 수신: ${(event.response as IncomingResponse?)?.status_code}');
         onFailed(event.response);
       });
       handlers.on(EventOnTransportError(), (EventOnTransportError event) {
@@ -3251,7 +3374,7 @@ class RTCSession extends EventManager implements Owner {
 
       // Must have SDP answer.
       if (sdpOffer) {
-        if (response!.body != null && response.body!.trim().isNotEmpty) {
+        if (response!.body == null || response.body!.trim().isEmpty) {
           onFailed();
           return;
         } else if (response.getHeader('Content-Type') != 'application/sdp') {
@@ -3730,6 +3853,7 @@ class RTCSession extends EventManager implements Owner {
 
       for (StatsReport s in senderStats) {
         senderStat += ' ${s.timestamp} ${s.id} ${s.type}:\n';
+        // ignore: always_specify_types
         s.values.forEach((key, value) {
           senderStat += '  $key:  $value\n';
         });
@@ -3742,6 +3866,7 @@ class RTCSession extends EventManager implements Owner {
 
       for (StatsReport s in receiverStats) {
         receiverStat += ' ${s.timestamp} ${s.id} ${s.type}\n';
+        // ignore: always_specify_types
         s.values.forEach((key, value) {
           receiverStat += '  $key:  $value\n';
         });

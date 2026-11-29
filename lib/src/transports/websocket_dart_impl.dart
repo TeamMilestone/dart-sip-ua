@@ -19,16 +19,30 @@ class SIPUAWebSocketImpl {
   OnMessageCallback? onMessage;
   OnCloseCallback? onClose;
   final int messageDelay;
+
+  /// Identifies the handshake currently in flight. close() and a connect
+  /// timeout bump it so a socket that completes afterwards is discarded.
+  /// (포크: 2026-11-29 통화 중 Wi-Fi→5G 에서 늦게 열린 옛 소켓이 살아남아 소켓이 둘이던
+  /// 문제를 우리는 `_abandoned` 로 막았다 — 순정의 이 시도 번호가 같은 일을 한다.)
+  int _attempt = 0;
+  bool _connecting = false;
+
+  /// True only when [WebSocketSettings.connectTimeout] is set. Without a
+  /// deadline, [isConnecting] stays false during the await and a second
+  /// connect() may overlap this one — that overlap is what recovers a
+  /// handshake the OS never finishes.
+  bool _blockOverlap = false;
+  Timer? _connectTimer;
+
+  /// 포크: onError 뒤에 onDone 이 이어져도 onClose 는 한 번만 전달한다(재연결이 두 번
+  /// 돌지 않게). impl 은 connect() 마다 새로 만들어지므로 impl 당 한 번이다.
   bool _closeNotified = false;
 
-  // `await WebSocket.connect` 동안 [_socket] 은 null 이라 readyState 로는 연결 중임을
-  // 알 수 없다. 그래서 연결 중 connect() 가 또 불리면 소켓이 둘 열려 둘 다 살아
-  // 있었다 (2026-11-29, 통화 중 Wi-Fi→5G: CONNECTED 두 번, 재등록 408).
-  bool _connecting = false;
-  // 연결 중에 close() 됨 — 늦게 열리면 바로 닫고 onOpen 을 알리지 않는다.
-  bool _abandoned = false;
+  /// 포크: [WebSocketSettings.pingInterval] 이 없을 때의 기본값. half-open(FIN 없는 단절)
+  /// 소켓은 이벤트가 영영 오지 않아 감지할 수 없다 — ping 무응답이면 Dart 가 소켓을 닫아
+  /// onDone 으로 올린다(2026-08-31). 순정 기본값은 ping 없음이다.
+  static const Duration _defaultPingInterval = Duration(seconds: 30);
 
-  // onError 후 onDone 이 이어져도 onClose 는 한 번만 전달한다.
   void _notifyClose(int? code, String? reason) {
     if (_closeNotified) return;
     _closeNotified = true;
@@ -40,7 +54,22 @@ class SIPUAWebSocketImpl {
       required WebSocketSettings webSocketSettings}) async {
     handleQueue();
     logger.i('connect $_url, ${webSocketSettings.extraHeaders}, $protocols');
+    int attempt = ++_attempt;
     _connecting = true;
+    _blockOverlap = webSocketSettings.connectTimeout != null;
+    _connectTimer?.cancel();
+    Duration? timeout = webSocketSettings.connectTimeout;
+    if (timeout != null) {
+      _connectTimer = Timer(timeout, () {
+        if (attempt != _attempt) {
+          return;
+        }
+        _connecting = false;
+        _connectTimer = null;
+        _attempt++;
+        _notifyClose(1006, 'connect timeout');
+      });
+    }
     try {
       WebSocket socket;
       if (webSocketSettings.allowBadCertificate) {
@@ -50,29 +79,47 @@ class SIPUAWebSocketImpl {
         socket = await WebSocket.connect(_url,
             protocols: protocols, headers: webSocketSettings.extraHeaders);
       }
-      _connecting = false;
-      if (_abandoned) {
-        logger.w('WebSocket opened after close() — closing it');
+
+      if (attempt != _attempt) {
+        // close() 됐거나 시간이 지났다 — 늦게 열린 소켓은 닫고 알리지 않는다.
+        logger.w('WebSocket opened after close()/timeout — closing it');
         socket.close();
         return;
       }
+
+      _connectTimer?.cancel();
+      _connectTimer = null;
+      _connecting = false;
       _socket = socket;
 
+      _socket!.pingInterval =
+          webSocketSettings.pingInterval ?? _defaultPingInterval;
+
       onOpen?.call();
-      // half-open(FIN 없는 단절) 소켓은 이벤트가 영영 오지 않아 감지 불가.
-      // ping 무응답 시 Dart 가 소켓을 닫아 onDone 으로 승격시킨다.
-      _socket!.pingInterval = const Duration(seconds: 30);
       _socket!.listen((dynamic data) {
+        if (attempt != _attempt) {
+          return;
+        }
         onMessage?.call(data);
       }, onError: (Object error) {
+        if (attempt != _attempt) {
+          return;
+        }
         logger.e('WebSocket stream error: $error');
         _notifyClose(500, error.toString());
       }, onDone: () {
-        _notifyClose(_socket!.closeCode, _socket!.closeReason);
+        if (attempt != _attempt) {
+          return;
+        }
+        _notifyClose(socket.closeCode, socket.closeReason);
       });
     } catch (e) {
+      if (attempt != _attempt) {
+        return;
+      }
       _connecting = false;
-      if (_abandoned) return;
+      _connectTimer?.cancel();
+      _connectTimer = null;
       _notifyClose(500, e.toString());
     }
   }
@@ -95,13 +142,23 @@ class SIPUAWebSocketImpl {
   }
 
   void close() {
-    if (_connecting) _abandoned = true;
-    if (_socket != null) _socket!.close();
+    _attempt++;
+    _connecting = false;
+    _blockOverlap = false;
+    _connectTimer?.cancel();
+    _connectTimer = null;
+    WebSocket? socket = _socket;
+    _socket = null;
+    if (socket != null) {
+      socket.close();
+    }
   }
 
   bool isConnecting() {
-    return _connecting ||
-        (_socket != null && _socket!.readyState == WebSocket.connecting);
+    if (_blockOverlap && _connecting) {
+      return true;
+    }
+    return _socket != null && _socket!.readyState == WebSocket.connecting;
   }
 
   /// For test only.

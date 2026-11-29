@@ -85,14 +85,18 @@ class SIPUAWebSocket extends SIPUASocketInterface {
     }
     logger.d('connecting to WebSocket $_url');
     try {
-      final SIPUAWebSocketImpl ws = SIPUAWebSocketImpl(_url!, _messageDelay);
-      _ws = ws;
+      SIPUAWebSocketImpl impl = SIPUAWebSocketImpl(_url!, _messageDelay);
+      _ws = impl;
 
-      // 바뀐 뒤의 옛 소켓 이벤트는 무시한다 — 늦게 온 옛 소켓의 close 가 이미 붙은
-      // 새 연결을 끊긴 것으로 바꿔 재연결이 새 연결을 다시 닫았다 (2026-11-29).
-      ws.onOpen = () {
-        if (!identical(_ws, ws)) {
-          ws.close();
+      // Callbacks are captured by the impl. A handshake that finishes after
+      // connect() has already replaced it must not mark this socket connected
+      // or deliver bytes: send() would write to the new impl, which may not
+      // be open yet, and the REGISTER is lost.
+      bool current() => identical(_ws, impl);
+
+      impl.onOpen = () {
+        if (!current()) {
+          impl.close();
           return;
         }
         _closed = false;
@@ -101,19 +105,25 @@ class SIPUAWebSocket extends SIPUASocketInterface {
         _onOpen();
       };
 
-      ws.onMessage = (dynamic data) {
-        if (!identical(_ws, ws)) return;
+      impl.onMessage = (dynamic data) {
+        if (!current()) {
+          impl.close();
+          return;
+        }
         _onMessage(data);
       };
 
-      ws.onClose = (int? closeCode, String? closeReason) {
+      impl.onClose = (int? closeCode, String? closeReason) {
+        if (!current()) {
+          impl.close();
+          return;
+        }
         logger.d('Closed [$closeCode, $closeReason]!');
-        if (!identical(_ws, ws)) return;
         _connected = false;
         _onClose(true, closeCode, closeReason);
       };
 
-      ws.connect(
+      impl.connect(
           protocols: <String>[_websocket_protocol],
           webSocketSettings: _webSocketSettings);
     } catch (e, s) {

@@ -28,8 +28,7 @@ bool _hold(List<String> directions, {String? sessionDirection}) =>
 
 void main() {
   group('isRemoteHoldOffer', () {
-    test('포커스 offer — 내 줄 recvonly 뒤 다른 참가자 자리 sendonly·inactive 는 보류 아님',
-        () {
+    test('포커스 offer — 내 줄 recvonly 뒤 다른 참가자 자리 sendonly·inactive 는 보류 아님', () {
       expect(_hold(<String>['recvonly', 'sendonly', 'sendonly']), isFalse);
       expect(_hold(<String>['recvonly', 'sendonly', 'inactive']), isFalse);
     });
@@ -67,6 +66,41 @@ void main() {
           isFalse);
       expect(RTCSession.isFocusContact('<sip:a@b>;isfocused'), isFalse);
       expect(RTCSession.isFocusContact(null), isFalse);
+    });
+  });
+
+  group('ICE restart 판정 (re-INVITE answer 를 기다릴지)', () {
+    const String before = 'v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n'
+        'a=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
+        'a=ice-ufrag:AbCd\r\na=ice-pwd:xxxxxxxxxxxxxxxxxxxxxxxx\r\na=mid:0\r\n'
+        'm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:AbCd\r\na=mid:1\r\n';
+
+    test('ice-ufrag 를 읽는다 (CRLF, 첫 값)', () {
+      expect(RTCSession.iceUfragOf(before), 'AbCd');
+      expect(RTCSession.iceUfragOf('v=0\r\n'), isNull);
+      expect(RTCSession.iceUfragOf(null), isNull);
+    });
+
+    test('ufrag 가 같으면 ICE restart 아님 — 포커스 re-INVITE 는 바로 답한다', () {
+      final String after = '$before'
+          'm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:AbCd\r\na=mid:2\r\n';
+      expect(
+          RTCSession.isIceRestart(
+              RTCSession.iceUfragOf(before), RTCSession.iceUfragOf(after)),
+          isFalse);
+    });
+
+    test('ufrag 가 바뀌면 ICE restart — 수집을 기다린다', () {
+      final String after = before.replaceAll('AbCd', 'WxYz');
+      expect(
+          RTCSession.isIceRestart(
+              RTCSession.iceUfragOf(before), RTCSession.iceUfragOf(after)),
+          isTrue);
+    });
+
+    test('처음 협상(이전 없음)이나 ufrag 를 못 읽으면 기다린다', () {
+      expect(RTCSession.isIceRestart(null, 'AbCd'), isTrue);
+      expect(RTCSession.isIceRestart('AbCd', null), isTrue);
     });
   });
 }
