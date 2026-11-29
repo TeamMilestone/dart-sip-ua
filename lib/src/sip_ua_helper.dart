@@ -18,6 +18,7 @@ import 'options.dart';
 import 'rtc_session.dart';
 import 'rtc_session/refer_subscriber.dart';
 import 'sip_message.dart';
+import 'socket_transport.dart';
 import 'stack_trace_nj.dart';
 import 'subscriber.dart';
 import 'transport_type.dart';
@@ -69,6 +70,19 @@ class SIPUAHelper extends EventManager {
   }
 
   RegistrationState get registerState => _registerState;
+
+  /// Stone Call (2026-11-29): 끊긴 전송을 백오프 대기 없이 지금 다시 연결한다.
+  /// UA·통화 세션은 그대로 둔다 — [stop]/[start] 는 진행 중인 통화를 끝내므로 통화 중
+  /// 네트워크 전환에는 이것을 쓴다. 연결되면 UA 가 알아서 다시 REGISTER 한다.
+  /// 이미 연결됐거나 연결 중이면(또는 UA 가 없으면) 아무것도 안 하고 false.
+  bool reconnectTransport() {
+    final SocketTransport? transport = _ua?.socketTransport;
+    if (transport == null || transport.isConnected() || transport.isConnecting()) {
+      return false;
+    }
+    transport.connect();
+    return true;
+  }
 
   void stop() async {
     if (_ua != null) {
@@ -671,13 +685,17 @@ class Call {
     _session.unmute(audio, video);
   }
 
-  void renegotiate({
+  /// [failed] 를 넘기면 실패가 통화를 끝내지 않는다 — [RTCSession.renegotiate] 참고.
+  /// re-INVITE 를 시작하지 못하면 false.
+  bool renegotiate({
     required Map<String, dynamic>? options,
     bool useUpdate = false,
     Function(IncomingMessage?)? done,
+    Function(dynamic response)? failed,
   }) {
     assert(_session != null, 'ERROR(renegotiate): rtc session is invalid!');
-    _session.renegotiate(options: options, useUpdate: useUpdate, done: done);
+    return _session.renegotiate(
+        options: options, useUpdate: useUpdate, done: done, failed: failed);
   }
 
   void sendDTMF(String tones, [Map<String, dynamic>? options]) {

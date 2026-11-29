@@ -85,26 +85,35 @@ class SIPUAWebSocket extends SIPUASocketInterface {
     }
     logger.d('connecting to WebSocket $_url');
     try {
-      _ws = SIPUAWebSocketImpl(_url!, _messageDelay);
+      final SIPUAWebSocketImpl ws = SIPUAWebSocketImpl(_url!, _messageDelay);
+      _ws = ws;
 
-      _ws!.onOpen = () {
+      // 바뀐 뒤의 옛 소켓 이벤트는 무시한다 — 늦게 온 옛 소켓의 close 가 이미 붙은
+      // 새 연결을 끊긴 것으로 바꿔 재연결이 새 연결을 다시 닫았다 (2026-11-29).
+      ws.onOpen = () {
+        if (!identical(_ws, ws)) {
+          ws.close();
+          return;
+        }
         _closed = false;
         _connected = true;
         logger.d('Web Socket is now connected');
         _onOpen();
       };
 
-      _ws!.onMessage = (dynamic data) {
+      ws.onMessage = (dynamic data) {
+        if (!identical(_ws, ws)) return;
         _onMessage(data);
       };
 
-      _ws!.onClose = (int? closeCode, String? closeReason) {
+      ws.onClose = (int? closeCode, String? closeReason) {
         logger.d('Closed [$closeCode, $closeReason]!');
+        if (!identical(_ws, ws)) return;
         _connected = false;
         _onClose(true, closeCode, closeReason);
       };
 
-      _ws!.connect(
+      ws.connect(
           protocols: <String>[_websocket_protocol],
           webSocketSettings: _webSocketSettings);
     } catch (e, s) {

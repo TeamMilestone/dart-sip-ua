@@ -183,6 +183,10 @@ class SocketTransport {
     logger.d(
         'reconnection attempt: $_recover_attempts. next connection attempt in $k seconds');
 
+    // 앞서 예약한 복구가 있으면 바꾼다 — 덮어쓰기만 하면 타이머가 쌓여 연결을 겹쳐 연다.
+    if (_recovery_timer != null) {
+      clearTimeout(_recovery_timer);
+    }
     _recovery_timer = setTimeout(() {
       if (!_close_requested && !(isConnected() || isConnecting())) {
         // Get the next available socket with higher weight.

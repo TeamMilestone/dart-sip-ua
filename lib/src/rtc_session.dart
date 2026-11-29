@@ -123,6 +123,11 @@ class RTCSession extends EventManager implements Owner {
   Timer? _iceDisconnectTimer;
   bool _isAttemptingIceRestart = false;
 
+  /// Stone Call (2026-11-29): 앱(IceRestartManager)이 ICE 복구를 맡는다.
+  /// true 면 ICE FAILED 에서 바로 끊지 않고(앱이 재시작을 먼저 시도하고, 다 쓰면 끊는다),
+  /// DISCONNECTED 20초 뒤 내부 재시작도 하지 않는다 — 두 재시작이 겹치지 않게.
+  bool appManagesIceRecovery = false;
+
   // SIP Timers.
   final SIPTimers _timers = SIPTimers();
 
@@ -1187,10 +1192,15 @@ class RTCSession extends EventManager implements Owner {
     return true;
   }
 
+  /// [failed] 를 넘기면 re-INVITE 실패(오류 응답·전송 오류·시간 초과)가 세션을 끝내지
+  /// 않고 [failed] 로 간다 — 통화 중 네트워크 전환의 ICE restart 를 앱이 다시 시도할 수
+  /// 있게 (Stone Call, 2026-11-29). 408/481 다이얼로그 오류는 그대로 세션을 끝낸다.
+  /// re-INVITE 를 시작하지 못하면(다른 INVITE 진행 중 등) false.
   bool renegotiate(
       {Map<String, dynamic>? options,
       bool useUpdate = false,
-      Function(IncomingMessage?)? done}) {
+      Function(IncomingMessage?)? done,
+      Function(dynamic response)? failed}) {
     logger.d('renegotiate()');
 
     options = options ?? <String, dynamic>{};
@@ -1230,6 +1240,10 @@ class RTCSession extends EventManager implements Owner {
     });
 
     handlers.on(EventCallFailed(), (EventCallFailed event) {
+      if (failed != null) {
+        failed(event.response);
+        return;
+      }
       terminate(<String, dynamic>{
         'cause': DartSIP_C.CausesType.WEBRTC_ERROR,
         'status_code': 500,
@@ -1258,7 +1272,8 @@ class RTCSession extends EventManager implements Owner {
         _sendReinvite(<String, dynamic>{
           'eventHandlers': handlers,
           'rtcOfferConstraints': rtcOfferConstraints,
-          'extraHeaders': options['extraHeaders']
+          'extraHeaders': options['extraHeaders'],
+          'nonFatal': failed != null,
         });
       }
     }
@@ -1704,11 +1719,15 @@ class RTCSession extends EventManager implements Owner {
         print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
         logger.e('ICE Connection State Failed.');
         _iceDisconnectTimer?.cancel();
-        terminate(<String, dynamic>{
-          'cause': DartSIP_C.CausesType.RTP_TIMEOUT,
-          'status_code': 408,
-          'reason_phrase': 'ICE Connection Failed'
-        });
+        if (appManagesIceRecovery) {
+          logger.w('ICE failed — 앱이 복구를 맡음, 세션 유지 (appManagesIceRecovery)');
+        } else {
+          terminate(<String, dynamic>{
+            'cause': DartSIP_C.CausesType.RTP_TIMEOUT,
+            'status_code': 408,
+            'reason_phrase': 'ICE Connection Failed'
+          });
+        }
       } else if (state ==
           RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
         print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -1716,7 +1735,9 @@ class RTCSession extends EventManager implements Owner {
         print('   타임스탬프: $timestamp');
         print('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
         logger.w('ICE Connection State Disconnected.');
-        if (_iceDisconnectTimer == null && !_isAttemptingIceRestart) {
+        if (appManagesIceRecovery) {
+          logger.d('ICE disconnect timer not started (앱이 복구를 맡음).');
+        } else if (_iceDisconnectTimer == null && !_isAttemptingIceRestart) {
           logger.i('Starting ICE disconnect timer...');
           _iceDisconnectTimer = Timer(const Duration(seconds: 20), () {
             logger.w('ICE disconnect timer fired!');
@@ -2820,6 +2841,8 @@ class RTCSession extends EventManager implements Owner {
     EventManager eventHandlers = options['eventHandlers'] ?? EventManager();
     Map<String, dynamic>? rtcOfferConstraints =
         options['rtcOfferConstraints'] ?? _rtcOfferConstraints;
+    // renegotiate(failed:) — 전송 오류·시간 초과도 세션을 끝내지 않고 onFailed 로.
+    final bool nonFatal = options['nonFatal'] == true;
 
     bool succeeded = false;
 
@@ -2926,12 +2949,20 @@ class RTCSession extends EventManager implements Owner {
         onFailed(event.response);
       });
       handlers.on(EventOnTransportError(), (EventOnTransportError event) {
-        print('❌ [Re-INVITE] EventOnTransportError 수신');
-        onTransportError(); // Do nothing because session ends.
+        print('❌ [Re-INVITE] EventOnTransportError 수신 (nonFatal=$nonFatal)');
+        if (nonFatal) {
+          onFailed();
+        } else {
+          onTransportError(); // Do nothing because session ends.
+        }
       });
       handlers.on(EventOnRequestTimeout(), (EventOnRequestTimeout event) {
-        print('❌ [Re-INVITE] EventOnRequestTimeout 수신');
-        onRequestTimeout(); // Do nothing because session ends.
+        print('❌ [Re-INVITE] EventOnRequestTimeout 수신 (nonFatal=$nonFatal)');
+        if (nonFatal) {
+          onFailed();
+        } else {
+          onRequestTimeout(); // Do nothing because session ends.
+        }
       });
       handlers.on(EventOnDialogError(), (EventOnDialogError event) {
         print('❌ [Re-INVITE] EventOnDialogError 수신');

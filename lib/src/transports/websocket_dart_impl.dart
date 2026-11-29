@@ -21,6 +21,13 @@ class SIPUAWebSocketImpl {
   final int messageDelay;
   bool _closeNotified = false;
 
+  // `await WebSocket.connect` 동안 [_socket] 은 null 이라 readyState 로는 연결 중임을
+  // 알 수 없다. 그래서 연결 중 connect() 가 또 불리면 소켓이 둘 열려 둘 다 살아
+  // 있었다 (2026-11-29, 통화 중 Wi-Fi→5G: CONNECTED 두 번, 재등록 408).
+  bool _connecting = false;
+  // 연결 중에 close() 됨 — 늦게 열리면 바로 닫고 onOpen 을 알리지 않는다.
+  bool _abandoned = false;
+
   // onError 후 onDone 이 이어져도 onClose 는 한 번만 전달한다.
   void _notifyClose(int? code, String? reason) {
     if (_closeNotified) return;
@@ -33,14 +40,23 @@ class SIPUAWebSocketImpl {
       required WebSocketSettings webSocketSettings}) async {
     handleQueue();
     logger.i('connect $_url, ${webSocketSettings.extraHeaders}, $protocols');
+    _connecting = true;
     try {
+      WebSocket socket;
       if (webSocketSettings.allowBadCertificate) {
         /// Allow self-signed certificate, for test only.
-        _socket = await _connectForBadCertificate(_url, webSocketSettings);
+        socket = await _connectForBadCertificate(_url, webSocketSettings);
       } else {
-        _socket = await WebSocket.connect(_url,
+        socket = await WebSocket.connect(_url,
             protocols: protocols, headers: webSocketSettings.extraHeaders);
       }
+      _connecting = false;
+      if (_abandoned) {
+        logger.w('WebSocket opened after close() — closing it');
+        socket.close();
+        return;
+      }
+      _socket = socket;
 
       onOpen?.call();
       // half-open(FIN 없는 단절) 소켓은 이벤트가 영영 오지 않아 감지 불가.
@@ -55,6 +71,8 @@ class SIPUAWebSocketImpl {
         _notifyClose(_socket!.closeCode, _socket!.closeReason);
       });
     } catch (e) {
+      _connecting = false;
+      if (_abandoned) return;
       _notifyClose(500, e.toString());
     }
   }
@@ -77,11 +95,13 @@ class SIPUAWebSocketImpl {
   }
 
   void close() {
+    if (_connecting) _abandoned = true;
     if (_socket != null) _socket!.close();
   }
 
   bool isConnecting() {
-    return _socket != null && _socket!.readyState == WebSocket.connecting;
+    return _connecting ||
+        (_socket != null && _socket!.readyState == WebSocket.connecting);
   }
 
   /// For test only.
