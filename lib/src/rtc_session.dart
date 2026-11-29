@@ -43,6 +43,10 @@ enum RtcSessionState {
  */
 const List<String?> holdMediaTypes = <String?>['audio', 'video'];
 
+/// ICE restart 가 아닌 재협상에서 수집 신호를 기다리는 시간 (ms). restart 면 이
+/// 안에 host candidate 가 오거나 연결이 gathering 이라 계속 기다린다.
+const int _renegotiationGatheringGraceMs = 300;
+
 class SIPTimers {
   Timer? ackTimer;
   Timer? expiresTimer;
@@ -1995,6 +1999,27 @@ class RTCSession extends EventManager implements Owner {
       return desc;
     }
 
+    // ICE restart 가 아닌 재협상(BUNDLE 위 re-INVITE 의 answer·hold 등)은 수집이
+    // 다시 일어나지 않아 위에서 New 로 되돌린 뒤 candidate 도 수집 상태 이벤트도
+    // 오지 않는다 — 그대로 두면 answer 가 영영 안 나간다(그룹 통화 포커스
+    // re-INVITE 에 200 OK 를 못 보내던 원인). 잠깐 기다려 아무 신호가 없고 연결도
+    // 수집 중이 아니면 지금 local description 으로 끝낸다. (JsSIP 은 restart 가
+    // 아니고 이미 complete 면 바로 끝낸다.)
+    setTimeout(() async {
+      if (finished ||
+          candidateCount > 0 ||
+          _iceGatheringState != RTCIceGatheringState.RTCIceGatheringStateNew) {
+        return;
+      }
+      RTCIceGatheringState? state;
+      try {
+        state = await _connection?.getIceGatheringState();
+      } catch (_) {}
+      if (state == RTCIceGatheringState.RTCIceGatheringStateGathering) return;
+      logger.i('createLocalDescription() | 수집 없음($state) → 바로 SDP 사용');
+      ready();
+    }, _renegotiationGatheringGraceMs);
+
     return completer.future;
   }
 
@@ -2236,6 +2261,40 @@ class RTCSession extends EventManager implements Owner {
     }
   }
 
+  /// 상대 offer 가 나를 보류하나 — 음성·영상 m= 줄이 모두 sendonly·inactive 일 때만.
+  ///
+  /// JsSIP 처럼 처음 활성 줄에서 멈춘다. 그룹 통화 포커스 offer 는 내 줄(recvonly)
+  /// 뒤에 다른 참가자 자리(sendonly, 나간 사람은 inactive)가 붙는데, 마지막 줄로
+  /// 판정하면 보류로 잘못 본다.
+  static bool isRemoteHoldOffer(Map<String, dynamic> sdp) {
+    bool hold = false;
+    for (Map<String, dynamic> media in sdp['media'] ?? <dynamic>[]) {
+      if (holdMediaTypes.indexOf(media['type']) == -1) continue;
+      String direction = media['direction'] ?? sdp['direction'] ?? 'sendrecv';
+      if (direction == 'sendonly' || direction == 'inactive') {
+        hold = true;
+      }
+      // If at least one of the streams is active don't emit 'hold'.
+      else {
+        return false;
+      }
+    }
+    return hold;
+  }
+
+  /// 그룹 통화 포커스가 보낸 요청인가 (RFC 4579 §4.1 Contact `;isfocus`).
+  static bool isFocusContact(String? contact) =>
+      RegExp(r';\s*isfocus\b', caseSensitive: false).hasMatch(contact ?? '');
+
+  static bool _isFocusRequest(IncomingRequest request) =>
+      isFocusContact(request.getHeader('Contact')?.toString());
+
+  /// 이미 보내는 로컬 영상 트랙이 있나.
+  bool _hasLocalVideoTrack() {
+    final MediaStream? local = _localMediaStream;
+    return local != null && local.getVideoTracks().isNotEmpty;
+  }
+
   Future<RTCSessionDescription> _processInDialogSdpOffer(
       IncomingRequest request) async {
     logger.d('_processInDialogSdpOffer()');
@@ -2252,18 +2311,14 @@ class RTCSession extends EventManager implements Owner {
         if (holdMediaTypes.indexOf(media['type']) == -1) continue;
         if (media['type'] == 'video') upgradeToVideo = true;
       }
-      // Loop media list items for hold
-      for (Map<String, dynamic> media in mediaList) {
-        if (holdMediaTypes.indexOf(media['type']) == -1) continue;
-        String direction = media['direction'] ?? sdp['direction'] ?? 'sendrecv';
-        if (direction == 'sendonly' || direction == 'inactive') {
-          hold = true;
-        }
-        // If at least one of the streams is active don't emit 'hold'.
-        else {
-          hold = false;
-        }
-      }
+      hold = isRemoteHoldOffer(sdp);
+    }
+
+    // 이미 영상을 보내고 있거나 그룹 통화 포커스(RFC 4579 Contact `;isfocus`)의
+    // re-INVITE 면 카메라를 새로 켜지 않는다 — 포커스는 참가자가 드나들 때마다
+    // 다른 참가자 자리를 담은 offer 를 다시 보낸다.
+    if (upgradeToVideo && (_isFocusRequest(request) || _hasLocalVideoTrack())) {
+      upgradeToVideo = false;
     }
 
     if (upgradeToVideo) {

@@ -17249,7 +17249,7 @@ class GrammarParser {
             _failure(_expect115);
           }
           if (success) {
-            final $1 = $$;
+            final $1 = $$[2];
             final $start = startPos4;
             var pos0 = _startPos;
             $$ = ((offset, reason) {
